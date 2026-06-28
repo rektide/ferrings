@@ -1,18 +1,24 @@
 # ferrings design corpus
 
 Design docs for taking ferrings from a focused TCP/HTTP `io_uring` transport to
-a comprehensive, multi-ring `io_uring` system for Node.js with socket and
-filesystem domains.
+an `io_uring` runtime for Node.js with socket, filesystem, and future I/O
+domains.
 
 Read in this order:
 
-1. **[architecture.md](./architecture.md)** — apex. The synthesis: the changed
-   mandate, the six-layer model, the three unifying abstractions (ring/worker/
-   domain; op-tag/token/registry; sources/sinks), the cross-cutting resource
-   managers, and the phased roadmap. The only doc that commits to decisions.
-2. **[structure.md](./structure.md)** — the concrete source/repo tree, what each
+1. **[arch.gptf.md](./arch.gptf.md)** — final synthesis. The
+   target architecture: a domain-blind, ring-count-aware runtime; flavor-coupled
+   executors; multishot streaming; BufferLease with a dedicated recycle ring;
+   cancellation; transparent fallback; observability; source shape; invariants;
+   roadmap; and kill criteria.
+2. **[architecture.md](./architecture.md)** — original apex. The earlier tidy
+   refactor synthesis: six-layer model, ring/worker/domain split, op-tag/token/
+   registry, sources/sinks, resource managers, and phased roadmap. Useful design
+   history, but superseded by the final runtime architecture above.
+3. **[structure.md](./structure.md)** — the concrete source/repo tree, what each
    module owns, where today's `src/uring.rs` + `src/lib.rs` code moves, the
-   dependency rules, and the file-level migration sequencing.
+   dependency rules, and the file-level migration sequencing. This reflects the
+   older apex and should be revised against `arch.gptf.md`.
 
 Reference material (≈75 % fact-finding, ≈25 % non-binding direction). Read the
 one for the subsystem you are touching:
