@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "ferring",
+  "project_id": "897d5dcc-c868-4b62-a477-4ae85287c585"
+}
