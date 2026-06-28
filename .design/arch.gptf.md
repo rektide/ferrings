@@ -20,6 +20,16 @@ all three v2 docs, adopts the decisive mechanism corrections from
 [`arch.glm2.md`](./arch.glm2.md), and uses the substrate framing and edge
 analysis from [`arch.gpt2.md`](./arch.gpt2.md).
 
+The striking fact across the whole corpus is **convergence**: the three
+round-two docs, written independently after reviewing each other's round-one
+work, land on the same spine. The v1 mechanism disputes — stream primitives,
+zero-copy posture, finalizer mechanics, flavor/executor orthogonality,
+cancellation — are all resolved in the same direction by all three. That
+convergence is treated here as settled. What remains is one derived decision
+(the recycle back-channel), a set of measurement-gated open questions, and the
+matter of presentation. This doc is decisive on the decision and adopts each
+predecessor's strongest concrete artifact rather than averaging.
+
 ## Thesis
 
 ferrings should become the **io_uring runtime for Node.js**: a domain-blind,
@@ -72,6 +82,7 @@ shape the target design.
 | JS commands use bounded mpsc plus eventfd wake. | [`enqueue_command`](../src/lib.rs#L304), [`drain_tcp_commands`](../src/uring.rs#L4040) | Command sources are reusable, but not every high-rate signal belongs on that path. |
 | Provided buffer rings and fixed send pools already exist. | [`ProvidedBufferRing`](../src/uring.rs#L1461), [`FixedSendBufferPool`](../src/uring.rs#L1391) | The slab substrate exists; the problem is ownership and lifetime across JS. |
 | The io-uring crate exposes future primitives. | `io-uring` 0.7.12 | `ReadMulti`, `MsgRingSendFd`, `AsyncCancel`, `Timeout`, `PollAdd`, `EpollCtl`, `Futex*`, `WaitId`, `Splice`, and ring setup flags are in scope. |
+| **napi finalizers run on the JS thread**, not the ring's owning executor thread. | napi 3.9.4, `napi_create_external_arraybuffer` (napi8) | Under single-issuer rings, a finalizer *cannot* recycle a ring slot directly — recycle must hand back to the owning executor. This single fact welds the buffer lifecycle to the dedicated recycle-ring design. |
 
 ## The Convergent Architecture
 
@@ -256,13 +267,61 @@ runtime emits request-id-correlated completions; JS handle maps decide settlemen
 ## Central Substrate
 
 Streaming, zero-copy, recycle, command sources, cancellation, and backpressure
-are one subsystem. Treating them separately is how the earlier designs produced
-wrong answers.
+are **one subsystem, not five concerns**. Treating them separately is how the
+earlier designs produced wrong answers: each predecessor split "zero-copy to JS
+`Buffer`" and "stream-native emission" into two north stars, when they are the
+same mechanism. The substrate unifies them into one spine; every domain
+downstream rides it.
+
+```mermaid
+flowchart LR
+    subgraph sources["ingestion (op sources)"]
+        MS["multishot op<br/>RecvMulti / ReadMulti<br/>(byte ingestion)"]
+        OS["windowed IO_LINK<br/>(ordered op sequences)"]
+        SH["one-shot op"]
+    end
+
+    subgraph bus["Completion Bus"]
+        C["Completion&#123;request_id, sequence, op,<br/>result, flags, payload&#125;"]
+    end
+
+    subgraph handles["JS handle map&#123;request_id&#125;"]
+        P["Promise<br/>(one-shot, settle on terminal)"]
+        RS["Readable / Writable<br/>(finite stream)"]
+        EE["EventEmitter / subscribe<br/>(infinite stream)"]
+    end
+
+    MS --> C
+    OS --> C
+    SH --> C
+    C -->|"TSFN batch"| P
+    C -->|"TSFN batch"| RS
+    C -->|"TSFN batch"| EE
+
+    BL["BufferLease&#123;slot, generation, buffer&#125;"]
+    C -.->|"zero-copy payload"| BL
+
+    RR["per-ring recycle ring<br/>(lock-free MPSC, drained by executor)"]
+    BL -->|"release() / finalizer<br/>(JS thread)"| RR
+    RR -->|"generation guard"| RP["re-provide slot<br/>to pbuf-ring"]
+
+    CAN["cancel(request_id)<br/>AsyncCancel + generation bump"]
+    CAN -.->|"bump generation"| RR
+    CAN -.->|"settle aborted"| handles
+```
+
+The diagram is the spine of the runtime. Read it left-to-right as the forward
+data path, and note the two back-edges (`release`/`finalizer` and `cancel`)
+that close the lifecycle through the recycle ring. The subsections below unpack
+each piece.
 
 ### Two Jobs, Two Mechanisms
 
-There are two different jobs that look like "streams" but require different
-kernel mechanisms.
+The v1 docs each picked a different wrong-or-partial stream primitive by
+conflating two genuinely different jobs: unbounded linked chains, windowed
+chains, multishot-for-everything. Naming the distinction dissolves the muddle
+that produced three different wrong answers. There are two different jobs that
+look like "streams" but require different kernel mechanisms:
 
 | Job | Correct mechanism | Why |
 |---|---|---|
@@ -359,11 +418,45 @@ multishot completion
   -> executor re-provides the slot to the kernel
 ```
 
-This must not ride the general command channel. Recycle writes are high-rate,
-fixed-size, allocation-free slot-id writes. JS send/close commands are lower-rate
-control messages with different batching and wake behavior. Welding recycle onto
-the command channel would put command-channel cost on the zero-copy hot path and
-create exactly the design that would have to be unwound later.
+```mermaid
+flowchart TD
+    COMP["multishot completion<br/>(owning executor)"]
+    ISSUE["executor issues<br/>BufferLease(slot, generation)"]
+    JS["JS consumes buffer"]
+    REL["release() / finalizer<br/>(JS thread)"]
+    RR["per-ring recycle ring<br/>(lock-free MPSC)"]
+    VAL["executor drains +<br/>validates generation"]
+    STALE{"generation<br/>still current?"}
+    REPROV["re-provide slot<br/>to kernel pbuf-ring"]
+    DROP["no-op: stale finalizer<br/>or double release"]
+
+    COMP --> ISSUE --> JS --> REL --> RR
+    RR -.->|"drained each tick<br/>by owning executor"| VAL --> STALE
+    STALE -->|"yes"| REPROV
+    STALE -->|"no (force-reclaimed / cancelled)"| DROP
+```
+
+The recycle back-channel is **a derived consequence of BufferLease + generation
++ single-issuer ownership, not a bold bet to attempt against a command-channel
+alternative.** Three reasons the command channel is the wrong shape, not merely
+an unproven one:
+
+1. **Recycle is a different traffic class.** Recycle writes are high-rate,
+   fixed-size, allocation-free slot-id writes — nothing like a send/close
+   command. Welding them onto the command channel inherits wakeup and batching
+   costs designed for a different traffic profile.
+2. **It is the natural home for the generation guard.** The recycle ring is
+   where stale-finalizer and double-release detection happens; making it a
+   dedicated structure makes the BufferLease safety story mechanical rather
+   than aspirational.
+3. **The try-big posture is misapplied here.** try-big exists to front-load
+   *audacious destination-shaping bets* (modern flavor default, zero-copy
+   `Buffer`, `MsgRingSendFd`). The recycle back-channel is hot-path plumbing
+   where the "safe" default (command channel) is genuinely the wrong shape.
+   Treating it as a bet inverts the cost of unwinding: build
+   command-channel-recycle first and a bottleneck touches the BufferLease
+   contract, the finalizer wiring, and the command source abstraction — exactly
+   the entrenchment try-big exists to avoid.
 
 The recycle ring is also the natural home for the generation check. If shutdown,
 cancel, or destroy force-reclaims a slot and bumps its generation, a stale
